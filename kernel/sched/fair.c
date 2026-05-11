@@ -8503,10 +8503,10 @@ simple:
 
 idle:
 	if (rf) {
-		new_tasks = newidle_balance(rq, rf);
+		new_tasks = sched_balance_newidle(rq, rf);
 
 		/*
-		 * Because newidle_balance() releases (and re-acquires)
+		 * Because sched_balance_newidle() releases (and re-acquires)
 		 * rq->lock, it is possible for any higher priority task to
 		 * appear. In that case we must re-start the pick_next_entity()
 		 * loop.
