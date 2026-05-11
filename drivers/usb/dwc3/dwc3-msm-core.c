@@ -3167,6 +3167,17 @@ static void mdwc3_update_u1u2_value(struct dwc3 *dwc)
 		dwc->dis_u2_entry_quirk = true;
 	}
 
+	/*
+	 * Force U1/U2 disable when DP 2-lane (multi_func/dock) is active.
+	 * GL3590 and similar hubs cannot handle USB3 LPM U1 transitions
+	 * without disrupting the shared DP Alt Mode lanes.
+	 */
+	if (mdwc->dp_state == DP_2_LANE) {
+		dwc->dis_u1_entry_quirk = true;
+		dwc->dis_u2_entry_quirk = true;
+		pr_info("DP2: U1/U2 forced off for dock stability\n");
+	}
+
 	dbg_log_string("speed:%d u1:%s u2:%s\n",
 		dwc->speed, dwc->dis_u1_entry_quirk ? "disabled" : "enabled",
 		dwc->dis_u2_entry_quirk ? "disabled" : "enabled");
@@ -5634,16 +5645,29 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes)
 		 * for the USB gadget driver.
 		 */
 		mdwc->refcnt_dp_usb--;
-		mdwc->dp_state = DP_NONE;
-		if (mdwc->drd_state == DRD_STATE_HOST) {
+		/*
+		 * For 2-lane DP (multi_func/dock), the USB host was already
+		 * running before DP activated and stayed running throughout.
+		 * Don't stop it on deactivation — the host is still needed
+		 * for USB devices and dock reconnection.
+		 */
+		if (mdwc->drd_state == DRD_STATE_HOST &&
+		    mdwc->dp_state != DP_2_LANE) {
 			if (!mdwc->refcnt_dp_usb)
 				dwc3_start_stop_host(mdwc, false);
-		} else {
+		}
+		mdwc->dp_state = DP_NONE;
+		if (mdwc->drd_state != DRD_STATE_HOST) {
 			dwc3_msm_clear_dp_only_params(mdwc);
 		}
 
 		mdwc->ss_phy->flags &= ~PHY_USB_DP_CONCURRENT_MODE;
 		mutex_unlock(&mdwc->role_switch_mutex);
+		{
+			struct dwc3 *d = platform_get_drvdata(mdwc->dwc3);
+			mdwc3_update_u1u2_value(d);
+			pr_info("DP2: U1/U2 restored\n");
+		}
 		return 0;
 	}
 
@@ -5669,6 +5693,22 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes)
 		pm_runtime_get_sync(&mdwc->dwc3->dev);
 		mdwc->ss_phy->flags |= PHY_USB_DP_CONCURRENT_MODE;
 		pm_runtime_put_sync(&mdwc->dwc3->dev);
+		{
+			struct dwc3 *d = platform_get_drvdata(mdwc->dwc3);
+			u32 reg;
+
+			mdwc3_update_u1u2_value(d);
+
+			/* Direct DCTL write to immediately clear U1/U2 hardware
+			 * initiate/accept bits.  GL3590 cannot handle U1/U2
+			 * LPM transitions without disrupting shared DP lanes.
+			 */
+			reg = dwc3_msm_read_reg(mdwc->base, DWC3_DCTL);
+			reg &= ~(DWC3_DCTL_INITU1ENA | DWC3_DCTL_ACCEPTU1ENA |
+				 DWC3_DCTL_INITU2ENA | DWC3_DCTL_ACCEPTU2ENA);
+			dwc3_msm_write_reg(mdwc->base, DWC3_DCTL, reg);
+			pr_info("DP2: DCTL=0x%08x U1/U2 hardware off\n", reg);
+		}
 		dbg_log_string("Set DP 2 lanes: success, refcnt:%d\n", mdwc->refcnt_dp_usb);
 		return 0;
 	}
