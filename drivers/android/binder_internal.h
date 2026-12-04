@@ -471,7 +471,6 @@ struct binder_proc {
 	bool sync_recv;
 	bool async_recv;
 	wait_queue_head_t freeze_wait;
-	struct dbitmap dmap;
 	struct list_head todo;
 #ifdef CONFIG_ANDROID_BINDER_LOGS
 	struct binder_stats stats;
@@ -500,7 +499,7 @@ struct binder_proc {
  */
 struct binder_proc_wrap {
 	struct binder_proc proc;
-	spinlock_t lock;
+	struct dbitmap dmap;
 	struct list_head delivered_freeze;
 };
 

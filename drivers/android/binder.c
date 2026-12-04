@@ -1290,13 +1290,13 @@ static struct binder_ref *binder_get_ref_olocked(struct binder_proc *proc,
 }
 
 /* Find the smallest unused descriptor the "slow way" */
-static u32 slow_desc_lookup_olocked(struct binder_proc *proc, u32 offset)
+static u32 slow_desc_lookup_olocked(struct binder_proc *proc)
 {
 	struct binder_ref *ref;
 	struct rb_node *n;
 	u32 desc;
 
-	desc = offset;
+	desc = 1;
 	for (n = rb_first(&proc->refs_by_desc); n; n = rb_next(n)) {
 		ref = rb_entry(n, struct binder_ref, rb_node_desc);
 		if (ref->data.desc > desc)
@@ -1316,19 +1316,22 @@ static int get_ref_desc_olocked(struct binder_proc *proc,
 				struct binder_node *node,
 				u32 *desc)
 {
-	struct dbitmap *dmap = &proc->dmap;
-	unsigned int nbits, offset;
+	struct dbitmap *dmap = &proc_wrapper(proc)->dmap;
 	unsigned long *new, bit;
+	unsigned int nbits;
 
 	/* 0 is reserved for the context manager */
-	offset = (node == proc->context->binder_context_mgr_node) ? 0 : 1;
-
-	if (!dbitmap_enabled(dmap)) {
-		*desc = slow_desc_lookup_olocked(proc, offset);
+	if (node == proc->context->binder_context_mgr_node) {
+		*desc = 0;
 		return 0;
 	}
 
-	if (dbitmap_acquire_next_zero_bit(dmap, offset, &bit) == 0) {
+	if (!dbitmap_enabled(dmap)) {
+		*desc = slow_desc_lookup_olocked(proc);
+		return 0;
+	}
+
+	if (dbitmap_acquire_first_zero_bit(dmap, &bit) == 0) {
 		*desc = bit;
 		return 0;
 	}
@@ -1431,7 +1434,7 @@ retry:
 
 static void binder_cleanup_ref_olocked(struct binder_ref *ref)
 {
-	struct dbitmap *dmap = &ref->proc->dmap;
+	struct dbitmap *dmap = &proc_wrapper(ref->proc)->dmap;
 	bool delete_node = false;
 
 	binder_debug(BINDER_DEBUG_INTERNAL_REFS,
@@ -1611,11 +1614,12 @@ static void binder_free_ref(struct binder_ref *ref)
 /* shrink descriptor bitmap if needed */
 static void try_shrink_dmap(struct binder_proc *proc)
 {
+	struct dbitmap *dmap = &proc_wrapper(proc)->dmap;
 	unsigned long *new;
 	int nbits;
 
 	binder_proc_lock(proc);
-	nbits = dbitmap_shrink_nbits(&proc->dmap);
+	nbits = dbitmap_shrink_nbits(dmap);
 	binder_proc_unlock(proc);
 
 	if (!nbits)
@@ -1623,7 +1627,7 @@ static void try_shrink_dmap(struct binder_proc *proc)
 
 	new = bitmap_zalloc(nbits, GFP_KERNEL);
 	binder_proc_lock(proc);
-	dbitmap_shrink(&proc->dmap, new, nbits);
+	dbitmap_shrink(dmap, new, nbits);
 	binder_proc_unlock(proc);
 }
 
@@ -1907,7 +1911,20 @@ static void binder_txn_latency_free(struct binder_transaction *t)
 
 static void binder_free_transaction(struct binder_transaction *t)
 {
-	struct binder_proc *target_proc = t->to_proc;
+	struct binder_thread *target_thread;
+	struct binder_proc *target_proc;
+
+	spin_lock(&t->lock);
+	target_proc = t->to_proc;
+	target_thread = t->to_thread;
+	/*
+	 * Pin target_thread to keep target_proc alive. Undelivered
+	 * transactions with !target_thread are safe, as target_proc
+	 * can only be the current context there.
+	 */
+	if (target_thread)
+		atomic_inc(&target_thread->tmp_ref);
+	spin_unlock(&t->lock);
 
 	trace_android_vh_free_oem_binder_struct(t);
 	if (target_proc) {
@@ -1922,6 +1939,10 @@ static void binder_free_transaction(struct binder_transaction *t)
 			t->buffer->transaction = NULL;
 		binder_inner_proc_unlock(target_proc);
 	}
+
+	if (target_thread)
+		binder_thread_dec_tmpref(target_thread);
+
 	if (trace_binder_txn_latency_free_enabled())
 		binder_txn_latency_free(t);
 	/*
@@ -5511,7 +5532,7 @@ static void binder_free_proc(struct binder_proc *proc)
 	put_task_struct(proc->tsk);
 	put_cred(proc->cred);
 	binder_stats_deleted(BINDER_STAT_PROC);
-	dbitmap_free(&proc->dmap);
+	dbitmap_free(&proc_wrapper(proc)->dmap);
 	trace_android_vh_binder_free_proc(proc);
 	proc_wrap = proc_wrapper(proc);
 	kmem_cache_free(binder_eproc_pool, proc_wrap);
@@ -6270,7 +6291,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 		return -ENOMEM;
 	proc = &proc_wrap->proc;
 
-	dbitmap_init(&proc->dmap);
+	dbitmap_init(&proc_wrapper(proc)->dmap);
 	spin_lock_init(&proc->inner_lock);
 	spin_lock_init(&proc->outer_lock);
 	get_task_struct(current->group_leader);
